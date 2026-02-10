@@ -1,0 +1,11 @@
+# Proxies for Variational Bot
+# Format: One proxy per line
+# Supported formats:
+#   http://ip:port
+#   http://user:pass@ip:port
+#   socks5://ip:port
+#   socks5://user:pass@ip:port
+#
+# Proxies are matched to private keys in order (1st key = 1st proxy)
+# If there are fewer proxies than keys, they cycle (key 5 uses proxy 1 if only 4 proxies)
+

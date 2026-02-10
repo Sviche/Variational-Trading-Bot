@@ -1,0 +1,8 @@
+# Private Keys for Variational Bot
+# Format: One private key per line
+# Can include or exclude 0x prefix
+#
+# Example:
+# 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
+# abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890
+

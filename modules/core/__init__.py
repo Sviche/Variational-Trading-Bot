@@ -1,0 +1,3 @@
+"""
+Variational Bot - Core Package
+"""
