@@ -147,7 +147,7 @@ Accounts → Cooldown → Available
 - Lower costs for high-volume trading
 
 ### MARKET Mode (fast farming)
-- Fee: **~0.05%** (Taker)
+- Fee: **~0%** (Taker)
 - Speed: ~2s per position
 - **50-100x faster**
 
