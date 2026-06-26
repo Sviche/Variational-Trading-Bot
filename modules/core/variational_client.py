@@ -24,6 +24,7 @@ import json
 from modules.core.logger import setup_logger
 from modules.core.constants import (
     BASE_URL,
+    PRICE_API_URL,
     CHAIN_ID,
     USDC_CONTRACT,
     SETTLEMENT_POOL_CONTRACT,
@@ -608,6 +609,21 @@ class VariationalClient:
                     )
 
             if status != 200:
+                error_message = str(
+                    data.get("error_message")
+                    or data.get("message")
+                    or data.get("raw")
+                    or data
+                )
+                if (
+                    status == 400
+                    and not referral_code
+                    and "no existing referral code found for this user" in error_message.lower()
+                ):
+                    raise Exception(
+                        "Login failed: this wallet appears to require a referral code for first login. "
+                        "Set REFERRAL_CODE in settings.py for new accounts."
+                    )
                 raise Exception(f"Login failed: {data}")
 
             # Извлекаем JWT из ответа
@@ -673,15 +689,38 @@ class VariationalClient:
 
     async def get_balance(self) -> Dict[str, Any]:
         """Получить балансы аккаунта"""
+        primary_error = None
+
+        try:
+            status, data = await self._request(
+                method="GET",
+                endpoint="/account/balance"
+            )
+
+            if status == 200:
+                return data
+
+            primary_error = Exception(f"Failed to get balance: {data}")
+        except Exception as e:
+            primary_error = e
+            self.logger.warning(
+                f"Primary balance endpoint unavailable, trying /portfolio fallback | error={e}"
+            )
+
         status, data = await self._request(
             method="GET",
-            endpoint="/account/balance"
+            endpoint="/portfolio"
         )
 
         if status != 200:
+            if primary_error:
+                raise Exception(
+                    f"Failed to get balance via /account/balance ({primary_error}) "
+                    f"and /portfolio ({data})"
+                )
             raise Exception(f"Failed to get balance: {data}")
 
-        return data
+        return self._normalize_portfolio_balance(data)
 
     async def get_positions(self, force_reauth: bool = False) -> List[Dict[str, Any]]:
         """
@@ -760,6 +799,58 @@ class VariationalClient:
         if last_exception:
             raise last_exception
         return []
+
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        """Аккуратно преобразовать значение к float."""
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _normalize_portfolio_balance(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Привести ответ /portfolio к форме, совместимой с /account/balance."""
+        balance = self._safe_float(data.get("balance"))
+        upnl = self._safe_float(data.get("upnl"))
+
+        return {
+            "available": balance,
+            "balance": balance,
+            "total": balance,
+            "equity": balance + upnl,
+            "upnl": upnl,
+            "source": "portfolio",
+            "raw": data
+        }
+
+    async def _fetch_public_metadata_stats(self) -> Dict[str, Any]:
+        """Получить публичную metadata/stats напрямую."""
+        session = await self._get_session()
+        response = await session.get(
+            f"{PRICE_API_URL}/metadata/stats",
+            headers={
+                "Accept": "application/json",
+                "User-Agent": self._get_user_agent(),
+                "Origin": "https://omni.variational.io",
+                "Referer": "https://omni.variational.io/"
+            },
+            timeout=HTTP_TIMEOUT_SETTINGS['total_timeout']
+        )
+
+        if response.status_code != 200:
+            raise Exception(
+                f"Failed to get metadata stats: status={response.status_code}, body={response.text[:300]}"
+            )
+
+        try:
+            data = response.json()
+        except Exception:
+            data = json.loads(response.text)
+
+        if not isinstance(data, dict):
+            raise Exception("Metadata stats response is not a JSON object")
+
+        return data
 
     # =========================================================================
     # Trading - Quotes
@@ -906,7 +997,7 @@ class VariationalClient:
         if status != 200:
             raise Exception(f"Failed to place limit order: {data}")
 
-        account_info = f"{account_name or self.account_address[:8]} | " if account_name or self.account_address else ""
+        account_info = f"{account_name or self.eth_address[:8]} | "
         self.logger.info(
             f"Limit order placed | {account_info}"
             f"market={underlying} | side={side} | qty={qty} | price={limit_price} | reduce_only={is_reduce_only}"
@@ -963,7 +1054,7 @@ class VariationalClient:
         if status != 200:
             raise Exception(f"Failed to place stop-loss order: {data}")
 
-        account_info = f"{account_name or self.account_address[:8]} | " if account_name or self.account_address else ""
+        account_info = f"{account_name or self.eth_address[:8]} | "
         self.logger.info(
             f"Stop-loss order placed | {account_info}"
             f"market={underlying} | side={side} | qty={qty} | "
@@ -1067,18 +1158,52 @@ class VariationalClient:
             self.logger.error(f"Failed to cancel all orders: {e}")
             return False
 
-    async def get_pending_orders(self) -> List[Dict[str, Any]]:
-        """Получить активные ордера"""
+    def _normalize_orders_response(self, data: Any) -> List[Dict[str, Any]]:
+        """Привести ответ /orders/v2 к единому списку ордеров."""
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            result = data.get("result")
+            if isinstance(result, list):
+                return result
+            orders = data.get("orders")
+            if isinstance(orders, list):
+                return orders
+        return []
+
+    async def get_orders(self) -> List[Dict[str, Any]]:
+        """
+        Получить список последних ордеров.
+
+        Актуальный `/orders/v2` больше не принимает query-параметр `status`
+        в формате, который использовал старый код, поэтому забираем список
+        целиком и фильтруем локально.
+        """
         status, data = await self._request(
             method="GET",
-            endpoint="/orders/v2",
-            params={"status": "pending"}
+            endpoint="/orders/v2"
         )
 
         if status != 200:
-            raise Exception(f"Failed to get pending orders: {data}")
+            raise Exception(f"Failed to get orders: {data}")
 
-        return data if isinstance(data, list) else data.get("orders", [])
+        return self._normalize_orders_response(data)
+
+    async def get_order_by_rfq_id(self, rfq_id: str) -> Optional[Dict[str, Any]]:
+        """Найти ордер по RFQ ID в последних ордерах."""
+        orders = await self.get_orders()
+        for order in orders:
+            if order.get("rfq_id") == rfq_id:
+                return order
+        return None
+
+    async def get_pending_orders(self) -> List[Dict[str, Any]]:
+        """Получить активные ордера"""
+        orders = await self.get_orders()
+        return [
+            order for order in orders
+            if str(order.get("status", "")).lower() == "pending"
+        ]
 
     # =========================================================================
     # Deposit (EIP-712 Permit)
@@ -1232,16 +1357,46 @@ class VariationalClient:
 
     async def get_markets(self) -> List[Dict[str, Any]]:
         """Получить список доступных рынков"""
-        status, data = await self._request(
-            method="GET",
-            endpoint="/markets",
-            auth_required=False
-        )
+        try:
+            status, data = await self._request(
+                method="GET",
+                endpoint="/markets",
+                auth_required=False
+            )
 
-        if status != 200:
-            raise Exception(f"Failed to get markets: {data}")
+            if status == 200:
+                return data if isinstance(data, list) else data.get("markets", [])
 
-        return data if isinstance(data, list) else data.get("markets", [])
+            self.logger.warning(f"/markets returned status={status}, trying metadata/stats fallback")
+        except Exception as e:
+            self.logger.warning(f"/markets endpoint unavailable, trying metadata/stats fallback | error={e}")
+
+        data = await self._fetch_public_metadata_stats()
+        listings = data.get("listings", [])
+        markets = []
+
+        for listing in listings:
+            ticker = (listing.get("ticker") or "").upper()
+            if not ticker:
+                continue
+
+            markets.append({
+                "ticker": ticker,
+                "underlying": ticker,
+                "name": listing.get("name") or ticker,
+                "instrument_type": "perpetual_future",
+                "settlement_asset": "USDC",
+                "funding_interval_s": listing.get("funding_interval_s", 3600),
+                "mark_price": listing.get("mark_price"),
+                "funding_rate": listing.get("funding_rate"),
+                "volume_24h": listing.get("volume_24h"),
+                "open_interest": listing.get("open_interest"),
+                "base_spread_bps": listing.get("base_spread_bps"),
+                "quotes": listing.get("quotes", {}),
+                "raw": listing
+            })
+
+        return markets
 
     async def get_mark_price(self, underlying: str) -> float:
         """Получить mark price для инструмента"""
@@ -1265,21 +1420,90 @@ class VariationalClient:
         Returns:
             Список свечей
         """
-        status, data = await self._request(
-            method="GET",
-            endpoint="/candles",
-            params={
+        now = datetime.utcnow()
+        interval_map = {
+            "1m": timedelta(minutes=1),
+            "5m": timedelta(minutes=5),
+            "15m": timedelta(minutes=15),
+            "1h": timedelta(hours=1),
+            "4h": timedelta(hours=4),
+            "1d": timedelta(days=1),
+        }
+        candle_delta = interval_map.get(interval, timedelta(hours=1))
+        start_dt = now - candle_delta * max(limit, 1)
+        iso_start = start_dt.replace(microsecond=0).isoformat() + "Z"
+        iso_end = now.replace(microsecond=0).isoformat() + "Z"
+        iso_ms_start = start_dt.isoformat(timespec='milliseconds') + "Z"
+        iso_ms_end = now.isoformat(timespec='milliseconds') + "Z"
+
+        request_variants = [
+            {
+                "underlying": underlying.upper(),
+                "period": interval,
+                "start": iso_start,
+                "end": iso_end,
+                "limit": limit
+            },
+            {
+                "underlying": underlying.upper(),
+                "period": interval,
+                "start": iso_ms_start,
+                "end": iso_ms_end,
+                "limit": limit
+            },
+            {
+                "underlying": underlying.upper(),
+                "period": interval,
+                "start": int(start_dt.timestamp()),
+                "end": int(now.timestamp()),
+                "limit": limit
+            },
+            {
+                "underlying": underlying.upper(),
+                "period": interval,
+                "start": int(start_dt.timestamp() * 1000),
+                "end": int(now.timestamp() * 1000),
+                "limit": limit
+            },
+            {
                 "underlying": underlying.upper(),
                 "interval": interval,
                 "limit": limit
-            },
-            auth_required=False
+            }
+        ]
+
+        last_error = None
+        collected_errors = []
+
+        for params in request_variants:
+            try:
+                status, data = await self._request(
+                    method="GET",
+                    endpoint="/candles",
+                    params=params,
+                    auth_required=False
+                )
+
+                if status == 200:
+                    return data if isinstance(data, list) else data.get("candles", [])
+
+                last_error = Exception(f"status={status}, response={data}")
+                collected_errors.append(str(last_error))
+            except Exception as e:
+                last_error = e
+                collected_errors.append(str(e))
+                if "cloudflare challenge" in str(e).lower():
+                    break
+
+        unique_errors = []
+        for error in collected_errors:
+            if error not in unique_errors:
+                unique_errors.append(error)
+
+        raise Exception(
+            "Failed to get candles: endpoint contract appears to have changed. "
+            f"Observed errors: {' | '.join(unique_errors[:4])}"
         )
-
-        if status != 200:
-            raise Exception(f"Failed to get candles: {data}")
-
-        return data if isinstance(data, list) else data.get("candles", [])
 
     # =========================================================================
     # Referral
@@ -1343,7 +1567,8 @@ class VariationalClient:
                 self.cfbm_expires_at.isoformat()
                 if self.cfbm_expires_at else None
             ),
-            "cfuvid_cookie": self.cfuvid_cookie
+            "cfuvid_cookie": self.cfuvid_cookie,
+            "cf_user_agent": self.cf_user_agent
         }
 
     @classmethod

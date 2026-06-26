@@ -34,6 +34,7 @@ from modules.core.logger import setup_logger
 from modules.core.account_pool import AccountPool, PooledAccount
 from modules.core.batch_trader import BatchTrader, AccountBatch
 from modules.helpers.price_manager import PriceManager
+from modules.helpers.account_manager import AccountManager
 from modules.data.database import DatabaseManager
 
 from settings import TRADING_SETTINGS, DELAYS
@@ -136,11 +137,14 @@ class BatchGenerator:
         # Попытка получить аккаунты
         accounts = self.pool.acquire_batch(
             count=batch_size,
-            require_valid_jwt=True,
+            require_valid_jwt=False,
             exclude_with_positions=True
         )
 
-        if len(accounts) < self.batch_size_range[0]:
+        min_batch_size = self.batch_size_range[0]
+        effective_min_size = 2 if min_batch_size > 2 else min_batch_size
+
+        if len(accounts) < effective_min_size:
             stats = self.pool.get_statistics()
             self.logger.debug(
                 f"Not enough accounts (need: {batch_size}, "
@@ -150,6 +154,13 @@ class BatchGenerator:
             if accounts:
                 self.pool.release_accounts(accounts, cooldown_seconds=0)
             return
+
+        if len(accounts) < min_batch_size:
+            self.logger.warning(
+                f"Configured minimum batch size is {min_batch_size}, "
+                f"but only {len(accounts)} accounts are available. "
+                f"Proceeding with a reduced batch."
+            )
 
         # Случайный рынок
         market = random.choice(self.markets)
@@ -295,9 +306,12 @@ class TradingWorker:
 
         # Разделяем аккаунты на лонги и шорты
         min_longs, max_longs = TRADING_SETTINGS['long_accounts_range']
+        max_possible_longs = max(1, len(task.accounts) - 1)
+        min_longs = min(min_longs, max_possible_longs)
+        max_longs = min(max_longs, max_possible_longs)
         long_count = random.randint(
             min_longs,
-            min(max_longs, len(task.accounts) - 1)
+            max_longs
         )
 
         random.shuffle(task.accounts)
@@ -387,6 +401,11 @@ class BatchOrchestrator:
     async def initialize(self):
         """Инициализация всех компонентов"""
         self.logger.info("Initializing BatchOrchestrator...")
+
+        # Для прямого запуска оркестратора (в т.ч. --single-batch)
+        # сначала синхронизируем локальные ключи/прокси в БД.
+        account_manager = AccountManager(db=self.db, logger=self.logger)
+        account_manager.sync_to_database()
 
         # Инициализируем пул аккаунтов
         self.pool = AccountPool(db=self.db, logger=self.logger)

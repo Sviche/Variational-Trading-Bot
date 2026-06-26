@@ -221,7 +221,56 @@ class BatchTrader:
         if account.name not in self._clients:
             client = await self.pool.create_client(account)
             self._clients[account.name] = client
-        return self._clients[account.name]
+
+        client = self._clients[account.name]
+
+        if not client.is_authenticated:
+            self.logger.info(
+                f"Authenticating account before trade | {account.name}"
+            )
+
+            login_success = await client.login(
+                cf_clearance=account.cf_clearance,
+                cf_user_agent=account.cf_user_agent
+            )
+            if not login_success:
+                raise Exception(f"Authentication failed for {account.name}")
+
+            creds = client.get_credentials()
+            account.jwt_token = creds.get("jwt_token")
+            account.cf_clearance = creds.get("cf_clearance")
+            account.cf_user_agent = creds.get("cf_user_agent")
+
+            jwt_expires_at = creds.get("jwt_expires_at")
+            if jwt_expires_at:
+                try:
+                    account.jwt_expires_at = datetime.fromisoformat(jwt_expires_at)
+                except ValueError:
+                    account.jwt_expires_at = None
+
+            try:
+                self.db.save_account(
+                    name=account.name,
+                    eth_address=account.eth_address,
+                    eth_private_key=account.eth_private_key,
+                    proxy=account.proxy,
+                    jwt_token=creds.get("jwt_token"),
+                    jwt_expires_at=creds.get("jwt_expires_at"),
+                    session_id=creds.get("session_id"),
+                    cf_clearance=creds.get("cf_clearance"),
+                    cf_clearance_expires_at=creds.get("cf_clearance_expires_at"),
+                    cfbm_cookie=creds.get("cfbm_cookie"),
+                    cfbm_expires_at=creds.get("cfbm_expires_at"),
+                    cfuvid_cookie=creds.get("cfuvid_cookie"),
+                    cf_user_agent=creds.get("cf_user_agent"),
+                    is_registered=1
+                )
+            except Exception as db_error:
+                self.logger.warning(
+                    f"Failed to persist refreshed credentials for {account.name}: {db_error}"
+                )
+
+        return client
 
     async def close_client(self, account_name: str):
         """Закрыть клиент"""
@@ -250,22 +299,36 @@ class BatchTrader:
 
         # Получаем аккаунты если не переданы
         if accounts is None:
-            accounts = self.pool.acquire_batch(count=batch_size)
+            accounts = self.pool.acquire_batch(
+                count=batch_size,
+                require_valid_jwt=False,
+                exclude_with_positions=True
+            )
 
         if len(accounts) < min_size:
+            if len(accounts) < 2:
+                self.logger.warning(
+                    f"Not enough accounts for batch | "
+                    f"required={min_size} | available={len(accounts)}"
+                )
+                # Освобождаем аккаунты
+                self.pool.release_accounts(accounts, cooldown_seconds=0)
+                return None
+
             self.logger.warning(
-                f"Not enough accounts for batch | "
-                f"required={min_size} | available={len(accounts)}"
+                f"Configured minimum batch size is {min_size}, "
+                f"but only {len(accounts)} accounts are available. "
+                f"Proceeding with a reduced batch."
             )
-            # Освобождаем аккаунты
-            self.pool.release_accounts(accounts, cooldown_seconds=0)
-            return None
 
         # Случайное количество лонгов
         min_longs, max_longs = TRADING_SETTINGS['long_accounts_range']
+        max_possible_longs = max(1, len(accounts) - 1)
+        min_longs = min(min_longs, max_possible_longs)
+        max_longs = min(max_longs, max_possible_longs)
         long_count = random.randint(
             min_longs,
-            min(max_longs, len(accounts) - 1)
+            max_longs
         )
 
         # Перемешиваем и разделяем
@@ -496,6 +559,46 @@ class BatchTrader:
                 size_usd=size_usd
             )
 
+    async def _resolve_order_status(
+        self,
+        client: VariationalClient,
+        rfq_id: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        """Получить актуальный статус ордера по RFQ ID."""
+        if not rfq_id:
+            return None
+
+        try:
+            return await client.get_order_by_rfq_id(rfq_id)
+        except Exception as e:
+            self.logger.debug(f"Failed to resolve order status for {rfq_id}: {e}")
+            return None
+
+    def _extract_order_error(self, order_data: Optional[Dict[str, Any]]) -> Optional[str]:
+        """Собрать понятное сообщение об отказе ордера."""
+        if not order_data:
+            return None
+
+        status = order_data.get("status")
+        clearing_status = order_data.get("clearing_status")
+        failed_risk_checks = order_data.get("failed_risk_checks") or []
+
+        parts = []
+        if status:
+            parts.append(f"status={status}")
+        if clearing_status:
+            parts.append(f"clearing_status={clearing_status}")
+
+        risk_messages = [
+            check.get("message")
+            for check in failed_risk_checks
+            if isinstance(check, dict) and check.get("message")
+        ]
+        if risk_messages:
+            parts.append("; ".join(risk_messages))
+
+        return " | ".join(parts) if parts else None
+
     async def _open_position_market(
         self,
         account: PooledAccount,
@@ -577,6 +680,12 @@ class BatchTrader:
                     raise Exception("Empty list response from accept_quote")
 
             rfq_id = result.get('rfq_id')
+            order_data = await self._resolve_order_status(client, rfq_id)
+            order_status = str((order_data or {}).get("status", "")).lower()
+
+            if order_status and order_status != "filled":
+                order_error = self._extract_order_error(order_data)
+                raise Exception(order_error or f"Market order not filled | status={order_status}")
 
             # Определяем сторону позиции
             position_side = "long" if side == "buy" else "short"
@@ -705,6 +814,7 @@ class BatchTrader:
                 )
 
                 order_id = order.get('order_id') or order.get('id', 'unknown')
+                rfq_id = order.get('rfq_id') or order_id
 
                 # 5. Ждем исполнения ордера
                 position_opened = await self._wait_for_limit_order_execution(
@@ -712,6 +822,7 @@ class BatchTrader:
                     client=client,
                     market=market,
                     side=side,
+                    rfq_id=rfq_id,
                     timeout=execution_timeout,
                     check_interval=check_interval
                 )
@@ -728,7 +839,7 @@ class BatchTrader:
                         size_usd=float(size_usd),
                         entry_price=limit_price,
                         opened_at=datetime.now(),
-                        rfq_id=order_id
+                        rfq_id=rfq_id
                     )
 
                     # Сохраняем в пуле
@@ -753,6 +864,13 @@ class BatchTrader:
 
                     return position
                 else:
+                    order_data = await self._resolve_order_status(client, rfq_id)
+                    order_status = str((order_data or {}).get("status", "")).lower()
+                    order_error = self._extract_order_error(order_data)
+
+                    if order_status == "rejected":
+                        raise Exception(order_error or "Limit order rejected")
+
                     # Ордер не исполнился - отменяем
                     self.logger.debug(
                         f"LIMIT order not filled in {execution_timeout}s, cancelling..."
@@ -826,6 +944,7 @@ class BatchTrader:
         client: VariationalClient,
         market: str,
         side: str,
+        rfq_id: Optional[str],
         timeout: float,
         check_interval: float
     ) -> bool:
@@ -852,6 +971,23 @@ class BatchTrader:
 
         while (time.time() - start_time) < timeout:
             try:
+                order_data = await self._resolve_order_status(client, rfq_id)
+                order_status = str((order_data or {}).get("status", "")).lower()
+                if order_status == "filled":
+                    elapsed = time.time() - start_time
+                    self.logger.debug(
+                        f"LIMIT order filled in {elapsed:.1f}s | {market}"
+                    )
+                    return True
+                if order_status == "rejected":
+                    order_error = self._extract_order_error(order_data)
+                    self.logger.warning(
+                        f"{account.name}: LIMIT order rejected | {order_error or rfq_id}"
+                    )
+                    return False
+                if order_status == "cancelled":
+                    return False
+
                 positions = await client.get_positions()
 
                 for pos in positions:
@@ -860,7 +996,7 @@ class BatchTrader:
                     
                     if instrument.get('underlying') == market:
                         qty = float(pos_info.get('qty', 0))
-                        if qty > 0:
+                        if abs(qty) > 0.000001:
                             elapsed = time.time() - start_time
                             self.logger.debug(
                                 f"LIMIT order filled in {elapsed:.1f}s | {market}"
@@ -2011,7 +2147,7 @@ class BatchTrader:
                     
                     if instrument.get('underlying') == position.market:
                         qty = float(pos_info.get('qty', 0))
-                        if qty > 0:
+                        if abs(qty) > 0.000001:
                             position_exists = True
                         break
 

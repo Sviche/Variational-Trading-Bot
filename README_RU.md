@@ -85,7 +85,12 @@ pip install -r requirements.txt
 ```
 
 ### 2. Настройка
-Создайте файлы конфигурации:
+Создайте файлы конфигурации из шаблонов в `user_data/`:
+- `user_data/private_keys.example.txt` → `user_data/private_keys.txt`
+- `user_data/proxies.example.txt` → `user_data/proxies.txt`
+- `user_data/referral_codes.example.txt` → `user_data/referral_codes.txt` (опционально)
+
+Затем заполните:
 - `user_data/private_keys.txt` — ваши Ethereum приватные ключи
 - `user_data/proxies.txt` — прокси для каждого аккаунта
 - Отредактируйте `settings.py` при необходимости

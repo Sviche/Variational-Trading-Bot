@@ -1,0 +1,2 @@
+# Optional referral codes
+# One code per line if needed

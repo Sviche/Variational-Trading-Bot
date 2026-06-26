@@ -3,11 +3,22 @@ Database Manager - Работа с SQLite базой данных для Variati
 """
 
 import sqlite3
+import re
 from typing import List, Optional, Dict, Any
 from pathlib import Path
 from datetime import datetime, timedelta
 
 from modules.core.logger import setup_logger
+
+
+INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+
+
+def strip_inline_comment(value: str) -> str:
+    """Удалить хвостовой inline-комментарий вида ` ... # comment`."""
+    if not value:
+        return ""
+    return INLINE_COMMENT_RE.sub("", value).strip()
 
 
 def normalize_proxy(proxy: str) -> str:
@@ -23,7 +34,9 @@ def normalize_proxy(proxy: str) -> str:
     if not proxy:
         return ""
     
-    proxy = proxy.strip()
+    proxy = strip_inline_comment(proxy)
+    if not proxy:
+        return ""
     
     # Уже в правильном формате
     if proxy.startswith('http://') or proxy.startswith('https://') or proxy.startswith('socks'):
@@ -692,10 +705,11 @@ class DatabaseManager:
         # Читаем приватные ключи
         try:
             with open(private_keys_file, 'r') as f:
-                private_keys = [
-                    line.strip() for line in f
-                    if line.strip() and not line.startswith('#')
-                ]
+                private_keys = []
+                for line in f:
+                    cleaned_line = strip_inline_comment(line.strip())
+                    if cleaned_line and not cleaned_line.startswith('#'):
+                        private_keys.append(cleaned_line)
         except FileNotFoundError:
             self.logger.warning(f"Файл {private_keys_file} не найден")
             return stats
@@ -704,10 +718,10 @@ class DatabaseManager:
         proxies = []
         try:
             with open(proxies_file, 'r') as f:
-                proxies = [
-                    line.strip() for line in f
-                    if line.strip() and not line.startswith('#')
-                ]
+                for line in f:
+                    cleaned_line = strip_inline_comment(line.strip())
+                    if cleaned_line and not cleaned_line.startswith('#'):
+                        proxies.append(cleaned_line)
         except FileNotFoundError:
             self.logger.debug(f"Файл прокси {proxies_file} не найден")
 

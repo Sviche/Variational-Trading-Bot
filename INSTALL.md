@@ -28,22 +28,22 @@ pip install -r requirements.txt
 ## Step 3: Configuration
 
 ### 3.1 Add Your Private Keys
-Open the file `user_data/private_keys.txt` and add your Ethereum private keys (one per line):
+Create `user_data/private_keys.txt` from `user_data/private_keys.example.txt` and add your Ethereum private keys (one per line):
 ```
 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef
 0xabcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890
 ```
 
-**Note:** The file is already created in the repository, just add your keys.
+**Note:** Real secrets are not stored in the repository. Use the example file as a template.
 
 ### 3.2 Add Your Proxies
-Open the file `user_data/proxies.txt` and add your proxies (one per line):
+Create `user_data/proxies.txt` from `user_data/proxies.example.txt` and add your proxies (one per line):
 ```
 http://user:password@1.2.3.4:8080
 socks5://user:password@5.6.7.8:1080
 ```
 
-**Note:** The file is already created in the repository, just add your proxies.
+**Note:** Real proxy data is not stored in the repository. Use the example file as a template.
 
 ### 3.3 Configure Trading Parameters (Optional)
 Edit `settings.py` if you need to change:

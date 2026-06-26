@@ -1,0 +1,3 @@
+# One private key per line
+# Example:
+# 0xYOUR_PRIVATE_KEY_HERE

@@ -28,6 +28,9 @@ logs/
 # Environment variables
 .env
 
+# Local diagnostics
+tmp_*.py
+
 # OS files
 .DS_Store
 Thumbs.db
@@ -39,4 +42,6 @@ tests/
 .github/
 
 # User data (sensitive)
-# Note: template files ARE tracked, but actual keys/proxies are added by user
+user_data/*.txt
+!user_data/*.example.txt
+!user_data/.gitkeep

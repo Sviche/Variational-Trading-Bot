@@ -149,6 +149,16 @@ class AccountPool:
 
         # Загружаем зарегистрированные аккаунты из БД
         db_accounts = self.db.get_registered_accounts()
+        if not db_accounts:
+            # Фоллбэк: если registered-аккаунтов ещё нет, но ключи уже
+            # синхронизированы из файлов, всё равно поднимаем их в пул.
+            # JWT будет получен лениво перед первой сделкой.
+            db_accounts = self.db.get_all_accounts()
+            if db_accounts:
+                self.logger.warning(
+                    "No registered accounts in DB, falling back to all synced accounts "
+                    "and re-authenticating on demand"
+                )
 
         async with self._lock:
             for acc in db_accounts:

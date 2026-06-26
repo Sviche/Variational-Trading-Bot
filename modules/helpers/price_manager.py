@@ -9,13 +9,15 @@ Rate Limits: 10 requests per 10 seconds per IP
 """
 
 import asyncio
-import aiohttp
+import gzip
+import json
+import urllib.request
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 from dataclasses import dataclass
 
 from modules.core.logger import setup_logger
-from modules.core.constants import PRICE_API_URL, PRICE_CACHE_TTL
+from modules.core.constants import PRICE_API_URL, PRICE_CACHE_TTL, PRICE_API_CONFIG
 
 
 @dataclass
@@ -71,6 +73,7 @@ class PriceManager:
         self.api_url = api_url
         self.cache_ttl = cache_ttl
         self.update_interval = update_interval
+        self.request_timeout = PRICE_API_CONFIG.get('request_timeout', 10.0)
         self.logger = logger or setup_logger()
         
         # Кэш цен по тикерам
@@ -80,12 +83,29 @@ class PriceManager:
         
         # Состояние
         self._running = False
-        self._session: Optional[aiohttp.ClientSession] = None
         self._update_task: Optional[asyncio.Task] = None
         
         # Статистика
         self._request_count = 0
         self._error_count = 0
+
+    def _fetch_stats_sync(self) -> Dict[str, Any]:
+        """Синхронно получить metadata/stats через stdlib HTTP-клиент."""
+        url = f"{self.api_url}/metadata/stats"
+        request = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+            }
+        )
+
+        with urllib.request.urlopen(request, timeout=self.request_timeout) as response:
+            raw = response.read()
+            if response.headers.get('Content-Encoding', '').lower() == 'gzip':
+                raw = gzip.decompress(raw)
+            return json.loads(raw.decode('utf-8'))
     
     @property
     def is_running(self) -> bool:
@@ -159,11 +179,7 @@ class PriceManager:
             
         self._running = True
         self.logger.info(f"Starting PriceManager | url={self.api_url}")
-        
-        # Создаем сессию
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-        
+
         # Первоначальная загрузка
         await self.refresh()
         
@@ -184,10 +200,6 @@ class PriceManager:
                 pass
             self._update_task = None
         
-        if self._session and not self._session.closed:
-            await self._session.close()
-            self._session = None
-        
         self.logger.info("PriceManager stopped")
     
     async def refresh(self) -> bool:
@@ -198,71 +210,54 @@ class PriceManager:
             True если успешно
         """
         try:
-            if self._session is None or self._session.closed:
-                self._session = aiohttp.ClientSession()
-            
-            async with self._session.get(
-                f"{self.api_url}/metadata/stats",
-                timeout=aiohttp.ClientTimeout(total=10)
-            ) as resp:
-                self._request_count += 1
-                
-                if resp.status != 200:
-                    self._error_count += 1
-                    self.logger.warning(f"Price API error | status={resp.status}")
-                    return False
-                
-                data = await resp.json()
-                self._raw_data = data
-                
-                # Парсим listings
-                listings = data.get('listings', [])
-                
-                for listing in listings:
-                    ticker = listing.get('ticker', '').upper()
-                    if not ticker:
-                        continue
-                    
-                    # Парсим quotes (берем size_1k для минимального размера)
-                    quotes = listing.get('quotes', {})
-                    size_1k = quotes.get('size_1k', {})
-                    
-                    # Если нет quotes для size_1k, пробуем size_100k
-                    if not size_1k:
-                        size_1k = quotes.get('size_100k', {})
-                    
-                    try:
-                        price_data = PriceData(
-                            ticker=ticker,
-                            mark_price=float(listing.get('mark_price', 0)),
-                            bid=float(size_1k.get('bid', 0)),
-                            ask=float(size_1k.get('ask', 0)),
-                            funding_rate=float(listing.get('funding_rate', 0)),
-                            volume_24h=float(listing.get('volume_24h', 0)),
-                            updated_at=datetime.now()
-                        )
-                        self._prices[ticker] = price_data
-                    except (ValueError, TypeError) as e:
-                        self.logger.debug(f"Failed to parse price for {ticker}: {e}")
-                
-                self._last_update = datetime.now()
-                self.logger.debug(
-                    f"Prices updated | tickers={len(self._prices)} | "
-                    f"age={self.cache_age:.1f}s"
-                )
-                return True
-                
-        except asyncio.TimeoutError:
-            self._error_count += 1
-            self.logger.debug("Price API timeout")
-            return False
-        except aiohttp.ClientError as e:
-            self._error_count += 1
-            self.logger.warning(f"Price API client error: {e}")
-            return False
+            self._request_count += 1
+            data = await asyncio.to_thread(self._fetch_stats_sync)
+            self._raw_data = data
+
+            # Парсим listings
+            listings = data.get('listings', [])
+
+            for listing in listings:
+                ticker = listing.get('ticker', '').upper()
+                if not ticker:
+                    continue
+
+                # Парсим quotes (берем size_1k для минимального размера)
+                quotes = listing.get('quotes', {})
+                size_1k = quotes.get('size_1k', {})
+
+                # Если нет quotes для size_1k, пробуем size_100k
+                if not size_1k:
+                    size_1k = quotes.get('size_100k', {})
+
+                try:
+                    price_data = PriceData(
+                        ticker=ticker,
+                        mark_price=float(listing.get('mark_price', 0)),
+                        bid=float(size_1k.get('bid', 0)),
+                        ask=float(size_1k.get('ask', 0)),
+                        funding_rate=float(listing.get('funding_rate', 0)),
+                        volume_24h=float(listing.get('volume_24h', 0)),
+                        updated_at=datetime.now()
+                    )
+                    self._prices[ticker] = price_data
+                except (ValueError, TypeError) as e:
+                    self.logger.debug(f"Failed to parse price for {ticker}: {e}")
+
+            self._last_update = datetime.now()
+            self.logger.debug(
+                f"Prices updated | tickers={len(self._prices)} | "
+                f"age={self.cache_age:.1f}s"
+            )
+            return True
+
         except Exception as e:
             self._error_count += 1
-            self.logger.error(f"Price API error: {e}")
+            error_str = str(e).lower()
+            if 'timeout' in error_str or 'timed out' in error_str:
+                self.logger.debug("Price API timeout")
+            else:
+                self.logger.warning(f"Price API error: {e}")
             return False
     
     async def _update_loop(self):

@@ -15,6 +15,16 @@ from modules.core.constants import PATHS
 from modules.data.database import DatabaseManager
 
 
+INLINE_COMMENT_RE = re.compile(r"\s+#.*$")
+
+
+def strip_inline_comment(value: str) -> str:
+    """Удалить хвостовой inline-комментарий вида ` ... # comment`."""
+    if not value:
+        return ""
+    return INLINE_COMMENT_RE.sub("", value).strip()
+
+
 def normalize_proxy(proxy: str) -> str:
     """
     Нормализовать прокси в формат http://user:pass@host:port
@@ -32,7 +42,9 @@ def normalize_proxy(proxy: str) -> str:
     if not proxy:
         return ""
     
-    proxy = proxy.strip()
+    proxy = strip_inline_comment(proxy)
+    if not proxy:
+        return ""
     
     # Уже в правильном формате
     if proxy.startswith('http://') or proxy.startswith('https://'):
@@ -164,7 +176,7 @@ class AccountManager:
 
             with open(filepath, 'r', encoding='utf-8') as f:
                 for line in f:
-                    line = line.strip()
+                    line = strip_inline_comment(line.strip())
                     # Пропускаем пустые строки и комментарии
                     if line and not line.startswith('#'):
                         lines.append(line)
